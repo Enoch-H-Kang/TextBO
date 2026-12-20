@@ -670,19 +670,17 @@ Your response:"""
             prompt: Prompt used to generate the image
             num_personas: Number of personas to sample for evaluation (only for training set)
             iteration_seed: Seed for reproducible persona sampling
-            use_test_set: If True, use the entire test set for evaluation. Otherwise, sample from the training set.
+            use_test_set: If True, use a fixed test subset up to num_personas. Otherwise, sample from the training set.
             return_individual_scores: If True, return (avg_score, individual_scores_dict). Otherwise, return just avg_score.
 
         Returns:
             If return_individual_scores=False: Average effectiveness score (1-5 scale)
             If return_individual_scores=True: Tuple of (avg_score, dict of persona_id -> effectiveness_score)
         """
-        if not image_path or not os.path.exists(image_path):
-            print(f"    Warning: Image not found for evaluation: {image_path}")
-            if return_individual_scores:
-                return 3.0, {}  # Default mediocre score with no individual scores
-            else:
-                return 3.0  # Default mediocre score
+        if not image_path or not os.path.isfile(image_path):
+            raise FileNotFoundError(f"Missing ad: {image_path}")
+        if num_personas < 1:
+            raise ValueError("num_personas must be positive")
         
         try:
             # Load image
@@ -691,14 +689,9 @@ Your response:"""
                     # Use test set for evaluation, but respect num_personas limit
                     personas_to_evaluate = self.test_personas
                     if len(personas_to_evaluate) == 0:
-                        print("    Warning: No test personas available for evaluation.")
-                        return 3.0
-                    
-                    # Set seed for reproducible persona sampling from test set
-                    rng = random.Random(iteration_seed + 2000) if iteration_seed is not None else random.Random()
-                    if iteration_seed is not None:
-                        print(f"    Using seed {iteration_seed + 2000} for test persona sampling")
-                    
+                        raise ValueError("No test personas")
+                    # Same panel across ads and runs unless the caller requests another one.
+                    rng = random.Random(2000 if iteration_seed is None else 2000 + iteration_seed)
                     # Sample from test set respecting num_personas limit
                     sampled_personas = rng.sample(list(personas_to_evaluate.items()), 
                                                 min(num_personas, len(personas_to_evaluate)))
@@ -707,8 +700,7 @@ Your response:"""
                     # Sample from the training set for optimization
                     personas_to_evaluate = self.train_personas
                     if len(personas_to_evaluate) == 0:
-                        print("    Warning: No training personas available for evaluation.")
-                        return 3.0
+                        raise ValueError("No training personas")
                     
                     # Set seed for reproducible persona sampling
                     rng = random.Random(iteration_seed + 1000) if iteration_seed is not None else random.Random()
@@ -735,20 +727,16 @@ Your response:"""
                         if "score_probs" in result:
                             # Convert dictionary to array in 1-5 order for soft weighting
                             prob_array = [result["score_probs"][str(i+1)] for i in range(5)]
-                            all_score_probs.append(np.array(prob_array, dtype=float))
-                            # Store individual effectiveness score
-                            individual_scores[persona_id] = result["effectiveness_score"]
+                            p = np.array(prob_array, dtype=float)
+                            if not np.isfinite(p).all() or (p < 0).any() or not np.isclose(p.sum(), 1):
+                                raise ValueError("Invalid rating probabilities")
+                            all_score_probs.append(p)
+                            individual_scores[persona_id] = float(p @ np.arange(1, 6))
                         else:
-                            # If no probs available, use uniform distribution instead of discrete
-                            print(f"      Warning: No score_probs for persona {persona_id}, using uniform distribution")
-                            all_score_probs.append(np.array([0.2, 0.2, 0.2, 0.2, 0.2], dtype=float))
-                            individual_scores[persona_id] = 3.0
+                            raise ValueError("Missing rating probabilities")
                         time.sleep(0.1)  # Rate limiting
                     except Exception as e:
-                        print(f"      Error evaluating persona {persona_id}: {e}")
-                        # Always use uniform distribution on error - never discrete
-                        all_score_probs.append(np.array([0.2, 0.2, 0.2, 0.2, 0.2], dtype=float))
-                        individual_scores[persona_id] = 3.0
+                        raise RuntimeError("Persona evaluation failed") from e
 
                 # Always calculate using soft weights - no discrete fallback
                 # Aggregate all probability distributions
@@ -765,11 +753,7 @@ Your response:"""
                     return avg_score
             
         except Exception as e:
-            print(f"    Error in evaluation: {e}")
-            if return_individual_scores:
-                return 3.0, {}
-            else:
-                return 3.0
+            raise RuntimeError(f"Cannot score {image_path}") from e
     
     def pil_to_part(self, img: Image.Image, mime="image/png"):
         """Convert PIL Image to Part for maximum compatibility."""
@@ -832,8 +816,10 @@ No explanation. Just the score."""
 
             # renormalize
             total = sum(probs.values())
+            if total <= 0 or not math.isfinite(total):
+                raise ValueError("No valid rating tokens")
             for k in probs:
-                probs[k] = probs[k] / total if total > 0 else 0.2
+                probs[k] /= total
 
             expected = sum(int(k) * v for k, v in probs.items())
             
@@ -847,12 +833,7 @@ No explanation. Just the score."""
             return result
             
         except Exception as e:
-            print(f"        Error predicting for persona {persona_id}: {e}")
-            return {
-                "persona_id": persona_id,
-                "effectiveness_score": 3.0,
-                "score_probs": {str(i+1): 0.2 for i in range(5)}
-            }
+            raise RuntimeError("Missing or invalid model response") from e
     
     def _predict_persona_effectiveness(self, persona_text: str, persona_id: str, 
                                      ad_image: Image.Image, prompt: str) -> float:
@@ -895,6 +876,8 @@ No explanation. Just the score."""
 
     def _optimize_sequential(self, T: int, G: int, N: int, eval_personas: int) -> Tuple[str, float, Optional[str], str]:
         """Run sequential T-BoN optimization (original algorithm)."""
+        if min(T, G, N, eval_personas) < 1:
+            raise ValueError("Search parameters must be positive")
         current_prompt = self.initial_prompt
         current_score = None  # Track score of current prompt
         optimization_log = []
@@ -908,7 +891,8 @@ No explanation. Just the score."""
             cached_analysis = None
             
             # G gradient descent steps
-            winner_image_path = None  # Track last valid winner across gradient steps
+            candidate_prompt = current_prompt
+            winner_image_path = None
             for g in range(1, G + 1):
                 print(f"\n--- Gradient Step {g}/{G} ---")
                 
@@ -919,10 +903,10 @@ No explanation. Just the score."""
                     print(f"Generating candidate {i}/{N}...")
                     
                     # Generate textual gradient using cached analysis
-                    gradient = self.generate_textual_gradient(current_prompt, self.history, cached_analysis)
+                    gradient = self.generate_textual_gradient(candidate_prompt, self.history, cached_analysis)
                     
                     # Apply gradient to create new prompt
-                    new_prompt = self.apply_gradient(current_prompt, gradient)
+                    new_prompt = self.apply_gradient(candidate_prompt, gradient)
                     
                     # Generate image from new prompt
                     image_path = self.generate_image(new_prompt, t, g, i, trajectory=0)
@@ -945,18 +929,18 @@ No explanation. Just the score."""
                     print(f"Selected candidate with image: {winner_image_path}")
                 else:
                     print(f"No valid image from gradient step {g}, keeping previous winner")
-                    candidate_prompt = current_prompt
+
             
             # Evaluate the final prompt from this iteration
             print(f"\nEvaluating iteration {t} result...")
             if winner_image_path and os.path.exists(winner_image_path):
                 score = self.evaluate_candidate(winner_image_path, candidate_prompt, eval_personas, iteration_seed)
             else:
-                score = 3.0  # Default score if no successful candidates
+                raise RuntimeError(f"No valid proposal at iteration {t}")
             
             # Only update current_prompt if new score exceeds previous score
             if current_score is None or score > current_score:
-                print(f"New score ({score:.3f}) exceeds previous score ({current_score:.3f} if not None), updating prompt")
+                print(f"New score ({score:.3f}) exceeds previous score ({current_score}), updating prompt")
                 current_prompt = candidate_prompt
                 current_score = score
             else:
@@ -992,7 +976,7 @@ No explanation. Just the score."""
                     "initial_prompt": self.initial_prompt,
                     "parameters": {"T": T, "G": G, "N": N, "eval_personas": eval_personas},
                     "iterations": optimization_log,
-                    "final_score": score,
+                    "final_score": current_score,
                     "final_prompt": current_prompt
                 }, f, indent=2, ensure_ascii=False)
         
@@ -1017,7 +1001,7 @@ No explanation. Just the score."""
             "parameters": {"T": T, "G": G, "N": N, "eval_personas": eval_personas},
             "base_seed": self.base_seed,
             "iterations": optimization_log,
-            "final_score": score,
+            "final_score": current_score,
             "final_prompt": current_prompt,
             "best_result": {
                 "iteration": best_iteration["iteration"],
@@ -1055,74 +1039,33 @@ No explanation. Just the score."""
             k: Number of parallel trajectories
             initial_ads: List of (ad_index, score, prompt, image_path) for k initial trajectories
         """
-        # Initialize k trajectories using provided initial ads or fallback to single prompt
-        if initial_ads and len(initial_ads) >= k:
-            trajectories = [{
-                'prompt': initial_ads[j][2],  # Use prompt from initial_ads[j]
-                'image_path': initial_ads[j][3] if os.path.exists(initial_ads[j][3]) else None,
-                'score': initial_ads[j][1]    # Use initial score
-            } for j in range(k)]
-            print(f"Initialized {k} trajectories with worst {k} ads as starting points")
-        else:
-            # Fallback to using the same initial prompt for all trajectories
-            trajectories = [{
-                'prompt': self.initial_prompt,
-                'image_path': None,
-                'score': None
-            } for _ in range(k)]
-            print(f"Warning: Not enough initial ads provided, using same initial prompt for all {k} trajectories")
-        
-        # Shared history H across all trajectories
-        H = []
-        # Meta-reflection R updated at end of each iteration
-        R = None
-        
-        optimization_log = []
-        
-        # Initialization: Only evaluate and log worst (1st) and kth worst ads to shared history
-        print("\n=== INITIALIZATION ===")
-        print(f"Evaluating boundary ads: worst (1st) and {k}th worst for shared history...")
-        
-        # Initialize all trajectories but only evaluate boundary cases
+        # Initialize every trajectory. Only the two endpoints seed shared history.
+        if min(T, G, N, k, eval_personas) < 1:
+            raise ValueError("Search parameters must be positive")
+        trajectories, H, optimization_log, R = [], [], [], None
         for j in range(k):
-            print(f"Setting up trajectory {j+1}/{k}...")
-            
-            # All trajectories should have existing ads from initial_ads by design
-            if trajectories[j]['image_path'] and trajectories[j]['score'] is not None:
-                print(f"Trajectory {j+1} initialized with existing ad (score: {trajectories[j]['score']:.3f})")
+            if initial_ads and j < len(initial_ads):
+                _, score, prompt, path = initial_ads[j]
             else:
-                print(f"Warning: Trajectory {j+1} missing initial ad data")
-                trajectories[j]['score'] = 3.0  # Default score
-        
-        # Only evaluate and log the worst (j=0) and kth worst (j=k-1) to shared history H
-        boundary_indices = [0]  # Always evaluate worst
-        if k > 1:
-            boundary_indices.append(k-1)  # Also evaluate kth worst if k > 1
-        
-        for j in boundary_indices:
-            print(f"Evaluating boundary ad: trajectory {j+1} ({'worst' if j == 0 else f'{k}th worst'})...")
-            
-            if trajectories[j]['image_path'] and trajectories[j]['score'] is not None:
-                # Use existing evaluation and add to shared history
-                H.append((trajectories[j]['prompt'], trajectories[j]['image_path'], trajectories[j]['score']))
-                print(f"Added trajectory {j+1} to shared history (score: {trajectories[j]['score']:.3f})")
-            else:
-                # Fallback: generate and evaluate if missing
-                initial_image_path = self.generate_image(trajectories[j]['prompt'], 0, 0, j+1, trajectory=j+1)
-                
-                if initial_image_path and os.path.exists(initial_image_path):
-                    initial_score = self.evaluate_candidate(initial_image_path, trajectories[j]['prompt'], eval_personas)
-                    trajectories[j]['image_path'] = initial_image_path
-                    trajectories[j]['score'] = initial_score
-                    H.append((trajectories[j]['prompt'], initial_image_path, initial_score))
-                    print(f"Trajectory {j+1} evaluated and added to shared history (score: {initial_score:.3f})")
-                else:
-                    print(f"Warning: Failed to generate image for trajectory {j+1}")
-                    trajectories[j]['score'] = 3.0
-                    H.append((trajectories[j]['prompt'], None, 3.0))
-        
-        print(f"Shared history initialized with {len(H)} boundary evaluations (worst and {k}th worst)")
-        
+                score, prompt, path = None, self.initial_prompt, None
+            seed = None
+            if not path or not os.path.isfile(path):
+                path = self.generate_image(prompt, 0, 0, j+1, trajectory=j+1)
+                score = None
+            if not path or not os.path.isfile(path):
+                raise RuntimeError(f"Missing initial ad for trajectory {j+1}")
+            path = os.fsdecode(path)
+            if score is None:
+                seed = self.base_seed + j
+                score = self.evaluate_candidate(path, prompt, eval_personas, seed)
+            score = float(score)
+            if not 1 <= score <= 5:
+                raise ValueError("Invalid initial score")
+            trajectories.append(dict(prompt=prompt, image_path=path, score=score,
+                                     trajectory=j+1, iteration=0, iteration_seed=seed))
+            if j in (0, k-1):
+                H.append((prompt, path, score))
+
         # Main optimization loop
         for t in range(1, T + 1):
             iteration_seed = self.base_seed + t * 100
@@ -1137,7 +1080,8 @@ No explanation. Just the score."""
                 current_score = trajectories[j]['score']  # Track current score for this trajectory
                 
                 # G gradient descent steps for this trajectory
-                winner_image_path = trajectories[j]['image_path']
+                candidate_prompt = current_prompt
+                winner_image_path = None
                 for g in range(1, G + 1):
                     print(f"Gradient Step {g}/{G} for trajectory {j+1}...")
                     
@@ -1146,10 +1090,10 @@ No explanation. Just the score."""
                     
                     for i in range(1, N + 1):
                         # Generate textual gradient conditioned on shared R
-                        gradient = self.generate_textual_gradient(current_prompt, H, R)
+                        gradient = self.generate_textual_gradient(candidate_prompt, H, R)
                         
                         # Apply gradient to create new prompt
-                        new_prompt = self.apply_gradient(current_prompt, gradient)
+                        new_prompt = self.apply_gradient(candidate_prompt, gradient)
                         
                         # Generate image from new prompt
                         image_path = self.generate_image(new_prompt, t, g, i, trajectory=j+1)
@@ -1161,34 +1105,31 @@ No explanation. Just the score."""
                     tournament_seed = iteration_seed + j * 100 + g * 10
                     step_winner_prompt, _, step_winner_image_path = self.tournament_select(candidates, tournament_seed)
                     
-                    # Update winner image path but store candidate prompt
+                    # Carry a valid step winner into the next edit.
                     if step_winner_image_path and os.path.exists(step_winner_image_path):
                         candidate_prompt = step_winner_prompt
                         winner_image_path = step_winner_image_path
-                    else:
-                        candidate_prompt = current_prompt
+
                 
                 # Evaluate final prompt for this trajectory
                 print(f"Evaluating trajectory {j+1} result...")
                 if winner_image_path and os.path.exists(winner_image_path):
                     score = self.evaluate_candidate(winner_image_path, candidate_prompt, eval_personas, iteration_seed + j)
                 else:
-                    score = 3.0  # Default score if no successful candidates
+                    raise RuntimeError(f"No valid proposal at iteration {t}, trajectory {j+1}")
                 
                 # Only update current_prompt if new score exceeds previous score
                 if current_score is None or score > current_score:
-                    print(f"Trajectory {j+1}: New score ({score:.3f}) exceeds previous score ({current_score:.3f} if not None), updating prompt")
+                    print(f"Trajectory {j+1}: New score ({score:.3f}) exceeds previous score ({current_score}), updating prompt")
                     current_prompt = candidate_prompt
                     current_score = score
+                    trajectories[j] = dict(prompt=current_prompt, image_path=winner_image_path,
+                                           score=current_score, trajectory=j+1, iteration=t,
+                                           iteration_seed=iteration_seed+j)
                 else:
                     print(f"Trajectory {j+1}: New score ({score:.3f}) does not exceed previous score ({current_score:.3f}), keeping previous prompt")
                 
-                # Store trajectory results
-                trajectories[j] = {
-                    'prompt': current_prompt,
-                    'image_path': winner_image_path,
-                    'score': current_score  # Store the current (best so far) score
-                }
+                # Record the evaluated proposal even when the incumbent wins.
                 
                 iteration_results.append({
                     "trajectory": j+1,
@@ -1198,6 +1139,7 @@ No explanation. Just the score."""
                     "current_prompt": current_prompt,  # The actual prompt being used
                     "current_score": current_score,    # The score of current prompt
                     "image_path": winner_image_path,
+                    "current_image_path": trajectories[j]["image_path"],
                     "iteration_seed": iteration_seed + j
                 })
                 
@@ -1236,12 +1178,7 @@ No explanation. Just the score."""
         best_score = best_trajectory["score"]
         best_image_path = best_trajectory.get("image_path")
         
-        # Find corresponding iteration info for logging
-        best_iteration = None
-        for entry in reversed(optimization_log):  # Search from latest entries
-            if entry["current_prompt"] == best_prompt and entry["current_score"] == best_score:
-                best_iteration = entry
-                break
+        best_iteration = best_trajectory  # Origin of the retained ad.
         
         # Copy best image to dedicated file if it exists
         best_image_final_path = None
@@ -1529,12 +1466,7 @@ def main(test_mode: bool = False, gepa_mode: bool = False, parallel_k: int = 1):
         # Keep references for backward compatibility
         initial_test_score = pre_optimization_scores["1_worst_dttts_ad"]["aggregate_score"]
 
-        # Add initial evaluation to history for more informed optimization
-        print("--- Adding initial evaluation to optimization history ---")
-        # Choose a path that will exist later (use the copied file if available)
-        seed_image_path = initial_image_dest if os.path.exists(initial_image_dest) else initial_image_path
-        optimizer.history.append((initial_prompt, seed_image_path, float(initial_test_score)))
-        print(f"Initial evaluation added to history for pattern analysis")
+        # Keep test scores exclusively for reporting.
 
         # Run optimization
         best_prompt, best_score_on_train, best_image_path, log_path = optimizer.optimize(
@@ -1579,8 +1511,8 @@ def main(test_mode: bool = False, gepa_mode: bool = False, parallel_k: int = 1):
                 # Add improvements vs all worst 5 ads
                 for rank in range(1, 6):
                     if f"{rank}_worst_dttts_ad" in pre_optimization_scores:
-                        worst_score = pre_optimization_scores[f"{rank}_worst_dttts_ad"]["aggregate_score"]
-                        log_data["test_set_results"][f"improvement_vs_{rank}_worst_dttts"] = final_test_score - worst_score
+                        rank_test_score = pre_optimization_scores[f"{rank}_worst_dttts_ad"]["aggregate_score"]
+                        log_data["test_set_results"][f"improvement_vs_{rank}_worst_dttts"] = final_test_score - rank_test_score
 
                 # Add detailed individual persona scores
                 log_data["pre_optimization_individual_scores"] = pre_optimization_scores

@@ -58,6 +58,8 @@ Implements the TextBO algorithm for optimizing prompts in language space using G
 
 **Use Case**: Start with an initial prompt and optimize it based on digital twin persona feedback for maximum effectiveness.
 
+Evaluation failures (missing ad image, no personas, invalid rating probabilities, or a failed model response) raise an error instead of silently falling back to a default score, so a broken run stops rather than reporting a misleading result. Test-set scores are used only for reporting and never enter the optimization history.
+
 ### `TextBO-GPT.py`
 **Purpose**: TextBO with OpenAI GPT (Multi-Model Implementation)
 
@@ -215,21 +217,19 @@ llm_config:
   max_tokens: 18192
 ```
 
-```
-
 ### Advertisement Optimization Workflow
 ```bash
 # 1. Generate ad variations from creative brief
-poetry run python ad_gen.py
+python ad_gen.py
 
 # 2. Evaluate ads using digital twin personas
-poetry run python ad_simulator.py
+python ad_simulator.py
 
 # 3. Run Thompson Sampling to find best ad
-poetry run python DTTTS.py
+python DTTTS.py
 
 # OR: Use TextBO to optimize ad prompts
-poetry run python TextBO.py --initial-prompt "Your starting prompt"
+python TextBO.py --parallel 3
 ```
 
 ---
